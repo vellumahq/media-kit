@@ -108,4 +108,13 @@ gint64 video_output_get_texture_id(VideoOutput* self);
 
 void video_output_notify_texture_update(VideoOutput* self);
 
+// Velluma: under X11, GDK's own GL context (GLX) can be current on the GTK
+// thread (Flutter 3.50 draws the view there through a GtkGLArea), and
+// libglvnd refuses to make an EGL context current on a thread where another
+// API's is (EGL_BAD_ACCESS). Released while mpv's context is current, and
+// put back after; nullptr where none was.
+GdkGLContext* video_output_release_gdk_gl_context();
+
+void video_output_restore_gdk_gl_context(GdkGLContext* context);
+
 #endif  // VIDEO_OUTPUT_H_

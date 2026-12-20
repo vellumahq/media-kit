@@ -49,6 +49,22 @@ static EGLConfig velluma_flutter_config(EGLDisplay display) {
   return config;
 }
 
+GdkGLContext* video_output_release_gdk_gl_context() {
+  GdkGLContext* context = gdk_gl_context_get_current();
+  if (context != NULL) {
+    g_object_ref(context);
+    gdk_gl_context_clear_current();
+  }
+  return context;
+}
+
+void video_output_restore_gdk_gl_context(GdkGLContext* context) {
+  if (context != NULL) {
+    gdk_gl_context_make_current(context);
+    g_object_unref(context);
+  }
+}
+
 // Puts back what was current: Flutter's context, or none where none was.
 static void velluma_restore(EGLDisplay ours, EGLDisplay display,
                             EGLSurface draw, EGLSurface read,
@@ -104,16 +120,18 @@ static void video_output_dispose(GObject* object) {
     
     // Free mpv_render_context with our own isolated EGL context
     if (self->render_context != NULL) {
+      GdkGLContext* gdk_context = video_output_release_gdk_gl_context();
       if (self->egl_context != EGL_NO_CONTEXT) {
         eglMakeCurrent(self->egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, self->egl_context);
       }
       mpv_render_context_free(self->render_context);
       self->render_context = NULL;
-      
+
       // Restore Flutter's context (Velluma: or none, where none was: the
       // isolated context is destroyed next, and must not stay current).
       velluma_restore(self->egl_display, current_display, flutter_draw_surface,
                       flutter_read_surface, flutter_context);
+      video_output_restore_gdk_gl_context(gdk_context);
     }
     
     // Clean up EGL resources
@@ -246,6 +264,7 @@ VideoOutput* video_output_new(FlTextureRegistrar* texture_registrar,
         
         if (self->egl_context != EGL_NO_CONTEXT) {
           // Make our isolated context current for initialization (surfaceless)
+          GdkGLContext* gdk_context = video_output_release_gdk_gl_context();
           if (eglMakeCurrent(self->egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, self->egl_context)) {
             // Create texture with our isolated context
             self->texture_gl = texture_gl_new(self);
@@ -304,6 +323,7 @@ VideoOutput* video_output_new(FlTextureRegistrar* texture_registrar,
           } else {
             g_printerr("media_kit: VideoOutput: Failed to make isolated EGL context current. Error: 0x%x\n", eglGetError());
           }
+          video_output_restore_gdk_gl_context(gdk_context);
         } else {
           g_printerr("media_kit: VideoOutput: Failed to create isolated EGL context. Error: 0x%x\n", eglGetError());
         }

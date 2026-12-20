@@ -94,9 +94,11 @@ static void texture_gl_dispose(GObject* object) {
   EGLSurface current_draw = eglGetCurrentSurface(EGL_DRAW);
   EGLSurface current_read = eglGetCurrentSurface(EGL_READ);
   
-  // Clean up Flutter's texture (in Flutter's context)
+  // Clean up Flutter's texture (in Flutter's context). Velluma: only where an
+  // EGL context is current: with none, the name would be deleted in whatever
+  // GL context is (GDK's, under X11), where it names something else.
   if (self->name != 0) {
-    glDeleteTextures(1, &self->name);
+    if (current_context != EGL_NO_CONTEXT) glDeleteTextures(1, &self->name);
     self->name = 0;
   }
   
@@ -113,6 +115,7 @@ static void texture_gl_dispose(GObject* object) {
     EGLContext egl_context = video_output_get_egl_context(video_output);
     
     if (egl_context != EGL_NO_CONTEXT) {
+      GdkGLContext* gdk_context = video_output_release_gdk_gl_context();
       eglMakeCurrent(egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, egl_context);
       
       if (self->mpv_texture != 0) {
@@ -124,8 +127,13 @@ static void texture_gl_dispose(GObject* object) {
         self->fbo = 0;
       }
       
-      // Restore previous context
-      eglMakeCurrent(current_display, current_draw, current_read, current_context);
+      // Restore previous context (Velluma: or none, where none was)
+      if (current_context == EGL_NO_CONTEXT) {
+        eglMakeCurrent(egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+      } else {
+        eglMakeCurrent(current_display, current_draw, current_read, current_context);
+      }
+      video_output_restore_gdk_gl_context(gdk_context);
     }
   }
   
