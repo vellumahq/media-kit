@@ -15,6 +15,51 @@
 #include <gdk/gdkwayland.h>
 #include <gdk/gdkx.h>
 
+// Velluma (docs/flutter-upgrade.md, FL2): Flutter's EGL display where no
+// context of Flutter's is current, found as Flutter 3.50 finds it
+// (fl_opengl_manager.cc): EGL hands out one display per native display.
+static EGLDisplay velluma_flutter_display() {
+  GdkDisplay* gdk_display = gdk_display_get_default();
+  EGLDisplay display = EGL_NO_DISPLAY;
+  if (GDK_IS_WAYLAND_DISPLAY(gdk_display)) {
+    display = eglGetPlatformDisplayEXT(
+        EGL_PLATFORM_WAYLAND_EXT,
+        gdk_wayland_display_get_wl_display(gdk_display), NULL);
+  } else if (GDK_IS_X11_DISPLAY(gdk_display)) {
+    display = eglGetPlatformDisplayEXT(
+        EGL_PLATFORM_X11_EXT, gdk_x11_display_get_xdisplay(gdk_display), NULL);
+  }
+  if (display != EGL_NO_DISPLAY && !eglInitialize(display, NULL, NULL)) {
+    return EGL_NO_DISPLAY;
+  }
+  return display;
+}
+
+// The config Flutter 3.50 chooses for its own contexts.
+static EGLConfig velluma_flutter_config(EGLDisplay display) {
+  const EGLint attributes[] = {EGL_RED_SIZE,   8, EGL_GREEN_SIZE,   8,
+                               EGL_BLUE_SIZE,  8, EGL_ALPHA_SIZE,   8,
+                               EGL_DEPTH_SIZE, 8, EGL_STENCIL_SIZE, 8,
+                               EGL_NONE};
+  EGLConfig config = NULL;
+  EGLint count = 0;
+  if (!eglChooseConfig(display, attributes, &config, 1, &count) || count < 1) {
+    return NULL;
+  }
+  return config;
+}
+
+// Puts back what was current: Flutter's context, or none where none was.
+static void velluma_restore(EGLDisplay ours, EGLDisplay display,
+                            EGLSurface draw, EGLSurface read,
+                            EGLContext context) {
+  if (context == EGL_NO_CONTEXT) {
+    eglMakeCurrent(ours, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+  } else {
+    eglMakeCurrent(display, draw, read, context);
+  }
+}
+
 struct _VideoOutput {
   GObject parent_instance;
   TextureGL* texture_gl;
@@ -65,10 +110,10 @@ static void video_output_dispose(GObject* object) {
       mpv_render_context_free(self->render_context);
       self->render_context = NULL;
       
-      // Restore Flutter's context
-      if (flutter_context != EGL_NO_CONTEXT) {
-        eglMakeCurrent(current_display, flutter_draw_surface, flutter_read_surface, flutter_context);
-      }
+      // Restore Flutter's context (Velluma: or none, where none was: the
+      // isolated context is destroyed next, and must not stay current).
+      velluma_restore(self->egl_display, current_display, flutter_draw_surface,
+                      flutter_read_surface, flutter_context);
     }
     
     // Clean up EGL resources
@@ -146,8 +191,18 @@ VideoOutput* video_output_new(FlTextureRegistrar* texture_registrar,
     EGLSurface flutter_draw_surface = eglGetCurrentSurface(EGL_DRAW);
     EGLSurface flutter_read_surface = eglGetCurrentSurface(EGL_READ);
     
-    if (flutter_display != EGL_NO_DISPLAY && flutter_context != EGL_NO_CONTEXT) {
-      self->egl_display = flutter_display;
+    // Velluma: Flutter 3.50 leaves no EGL context current on this thread
+    // (its Linux view draws on a Wayland subsurface of its own, through its
+    // own EGL contexts). The same display is found the way Flutter finds it,
+    // and a config chosen with Flutter's attributes: mpv's context is an
+    // isolated one anyway, sharing frames through EGLImages on that display.
+    // Without this, every frame was drawn by the CPU on the UI thread.
+    EGLDisplay display = flutter_display;
+    if (display == EGL_NO_DISPLAY || flutter_context == EGL_NO_CONTEXT) {
+      display = velluma_flutter_display();
+    }
+    if (display != EGL_NO_DISPLAY) {
+      self->egl_display = display;
       
       // Bind OpenGL ES API (Flutter uses OpenGL ES on Linux)
       eglBindAPI(EGL_OPENGL_ES_API);
@@ -156,7 +211,12 @@ VideoOutput* video_output_new(FlTextureRegistrar* texture_registrar,
       EGLConfig config = NULL;
       EGLint config_id = 0;
       
-      if (eglQueryContext(self->egl_display, flutter_context, EGL_CONFIG_ID, &config_id)) {
+      if (flutter_context == EGL_NO_CONTEXT) {
+        config = velluma_flutter_config(self->egl_display);
+        if (config != NULL) {
+          g_print("media_kit: VideoOutput: Flutter's EGL display, a config like Flutter's (no context current).\n");
+        }
+      } else if (eglQueryContext(self->egl_display, flutter_context, EGL_CONFIG_ID, &config_id)) {
         g_print("media_kit: VideoOutput: Flutter's EGL config ID: %d\n", config_id);
         
         // Get Flutter's exact config
@@ -239,7 +299,8 @@ VideoOutput* video_output_new(FlTextureRegistrar* texture_registrar,
             }
             
             // Restore Flutter's context
-            eglMakeCurrent(flutter_display, flutter_draw_surface, flutter_read_surface, flutter_context);
+            velluma_restore(self->egl_display, flutter_display, flutter_draw_surface,
+                            flutter_read_surface, flutter_context);
           } else {
             g_printerr("media_kit: VideoOutput: Failed to make isolated EGL context current. Error: 0x%x\n", eglGetError());
           }

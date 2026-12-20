@@ -27,6 +27,30 @@ static PFNEGLDESTROYIMAGEKHRPROC eglDestroyImageKHR = NULL;
 static PFNGLEGLIMAGETARGETTEXTURE2DOESPROC glEGLImageTargetTexture2DOES = NULL;
 #endif
 
+// Velluma (docs/flutter-upgrade.md, FL2): the frame mpv renders in its own
+// context is complete before Flutter's context samples it. A fence where the
+// display has one (EGL_KHR_fence_sync), waited on by the GPU where it can
+// (EGL_KHR_wait_sync) or else by this thread; glFinish where there is none.
+static EGLSyncKHR velluma_fence(EGLDisplay display) {
+  if (!epoxy_has_egl_extension(display, "EGL_KHR_fence_sync")) {
+    glFinish();
+    return EGL_NO_SYNC_KHR;
+  }
+  return eglCreateSyncKHR(display, EGL_SYNC_FENCE_KHR, NULL);
+}
+
+static void velluma_wait(EGLDisplay display, EGLSyncKHR sync) {
+  if (sync == EGL_NO_SYNC_KHR) return;
+  if (epoxy_has_egl_extension(display, "EGL_KHR_wait_sync")) {
+    eglWaitSyncKHR(display, sync, 0);
+  } else {
+    // At most a quarter of a second: a frame late, never a hang.
+    eglClientWaitSyncKHR(display, sync, EGL_SYNC_FLUSH_COMMANDS_BIT_KHR,
+                         250000000);
+  }
+  eglDestroySyncKHR(display, sync);
+}
+
 static void init_egl_image_extensions() {
   static gboolean initialized = FALSE;
   if (!initialized) {
@@ -240,9 +264,14 @@ gboolean texture_gl_populate_texture(FlTextureGL* texture,
     // Render mpv frame to mpv's texture
     mpv_opengl_fbo fbo{(gint32)self->fbo, required_width, required_height, 0};
     int flip_y = 0;
+    // Velluma: never wait here for the frame's display time. This runs inside
+    // Flutter's compositing (a texture's populate); a render that blocks
+    // holds up the thread the next frame is built on.
+    int block_for_target_time = 0;
     mpv_render_param params[] = {
         {MPV_RENDER_PARAM_OPENGL_FBO, &fbo},
         {MPV_RENDER_PARAM_FLIP_Y, &flip_y},
+        {MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME, &block_for_target_time},
         {MPV_RENDER_PARAM_INVALID, NULL},
     };
     mpv_render_context_render(render_context, params);
@@ -250,11 +279,18 @@ gboolean texture_gl_populate_texture(FlTextureGL* texture,
     // Unbind FBO
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     
-    // Flush to ensure rendering is complete
+    // Velluma: a fence after mpv's render, in mpv's context. A flush alone
+    // doesn't make the frame complete for another context: Flutter could
+    // sample it half drawn (Flutter 3.50's Wayland subsurface no longer copies
+    // every frame through the CPU, which used to order the two).
+    EGLSyncKHR rendered = velluma_fence(egl_display);
     glFlush();
     
     // Restore Flutter's context
     eglMakeCurrent(flutter_display, flutter_draw, flutter_read, flutter_context);
+    
+    // Velluma: Flutter's context waits on the GPU for the frame to be done.
+    velluma_wait(egl_display, rendered);
   }
   
   *target = GL_TEXTURE_2D;
